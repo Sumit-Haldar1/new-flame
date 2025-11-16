@@ -1,0 +1,64 @@
+{
+  "taskid": "59d06b7526964db86cf37c70e8e0cdb6bd7aa710",
+  "backend": "shm",
+  "brokers": [
+    { "host": "localhost", "sort": "mqtt" },
+    { "host": "localhost:10104", "sort": "p2p" },
+    { "host": "localhost", "sort": "shm" }
+  ],
+  "groupAssociation": {
+    "leaf-agg-coord-channel": "default",
+    "edge-channel": "default",
+    "param-channel": "default"
+  },
+  "channels": [
+    {
+      "name": "leaf-agg-coord-channel",
+      "description": "Coordinator ↔ Leaf Aggregator control channel",
+      "pair": ["leaf-aggregator", "coordinator"],
+      "groupBy": { "type": "tag", "value": ["default"] },
+      "funcTags": {
+        "leaf-aggregator": ["coordinate"],
+        "coordinator": ["coordinateWithLeafAgg"]
+      }
+    },
+    {
+      "name": "edge-channel",
+      "description": "Middle Aggregator ↔ Leaf Aggregator model exchange",
+      "pair": ["middle-aggregator", "leaf-aggregator"],
+      "groupBy": { "type": "tag", "value": ["default"] },
+      "funcTags": {
+        "middle-aggregator": ["distribute", "aggregate"],
+        "leaf-aggregator": ["fetch", "upload"]
+      }
+    },
+    {
+      "name": "param-channel",
+      "description": "Leaf Aggregator ↔ Trainers model exchange",
+      "pair": ["leaf-aggregator", "trainer"],
+      "groupBy": { "type": "tag", "value": ["default"] },
+      "funcTags": {
+        "leaf-aggregator": ["distribute", "aggregate"],
+        "trainer": ["fetch", "upload"]
+      }
+    }
+  ],
+  "hyperparameters": {
+    "rounds": 5,
+    "batchSize": 32,
+    "learningRate": 0.01
+  },
+  "optimizer": {
+    "sort": "fedavg",
+    "kwargs": {}
+  },
+  "job": {
+    "id": "622a358619ab59012eabeefb",
+    "name": "mnist"
+  },
+  "registry": { "sort": "dummy", "uri": "" },
+  "selector": { "sort": "default", "kwargs": {} },
+  "maxRunTime": 600,
+  "realm": "default-cluster",
+  "role": "leaf-aggregator"
+}

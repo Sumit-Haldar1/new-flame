@@ -1,0 +1,6 @@
+Test Loss: 0.1451
+Test Accuracy: 9571/10000 (95.71%)
+Test Loss: 0.0794
+Test Accuracy: 9751/10000 (97.51%)
+Test Loss: 0.0643
+Test Accuracy: 9793/10000 (97.93%)

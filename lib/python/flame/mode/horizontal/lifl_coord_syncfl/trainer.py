@@ -77,7 +77,7 @@ class Trainer(BaseTrainer):
         end = channel.one_end()
         msg, _ = channel.recv(end)
 
-        self._work_done = msg[MessageType.EOT]
+        self._work_done = msg.get(MessageType.EOT, False)
         if self._work_done:
             logger.debug("work is done")
             return

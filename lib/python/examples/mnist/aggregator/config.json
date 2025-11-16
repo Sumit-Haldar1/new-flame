@@ -1,6 +1,6 @@
 {
     "taskid": "49d06b7526964db86cf37c70e8e0cdb6bd7aa742",
-    "backend": "p2p",
+    "backend": "shm",
     "brokers": [
         {
             "host": "localhost",
@@ -9,6 +9,10 @@
         {
             "host": "localhost:10104",
             "sort": "p2p"
+        },
+        {
+            "host":"localhost",
+            "sort": "shm"
         }
     ],
     "groupAssociation": {
@@ -47,7 +51,7 @@
     "hyperparameters": {
         "batchSize": 32,
         "learningRate": 0.01,
-        "rounds": 20
+        "rounds": 100
     },
     "baseModel": {
         "name": "",

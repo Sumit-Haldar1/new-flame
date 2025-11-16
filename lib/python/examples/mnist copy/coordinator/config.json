@@ -1,0 +1,104 @@
+{
+    "taskid": "000coord00000000000000000000000000000001",
+    "backend": "mqtt",
+    "brokers": [
+        {
+            "host": "localhost",
+            "sort": "mqtt"
+        },
+        {
+            "host": "localhost:10104",
+            "sort": "p2p"
+        },
+        {
+            "host": "localhost",
+            "sort": "shm"
+        }
+    ],
+    "groupAssociation": {
+        "top-agg-coord-channel": "default",
+        "middle-agg-coord-channel": "default",
+        "leaf-agg-coord-channel": "default",
+        "trainer-coord-channel": "default"
+    },
+    "channels": [
+        {
+            "name": "top-agg-coord-channel",
+            "description": "Coordination between top aggregator and coordinator",
+            "pair": [
+                "top-aggregator",
+                "coordinator"
+            ],
+            "groupBy": {
+                "type": "tag",
+                "value": ["default"]
+            },
+            "funcTags": {
+                "top-aggregator": ["coordinate"],
+                "coordinator": ["coordinateWithTopAgg"]
+            }
+        },
+        {
+            "name": "middle-agg-coord-channel",
+            "description": "Coordination between middle aggregator and coordinator",
+            "pair": [
+                "middle-aggregator",
+                "coordinator"
+            ],
+            "groupBy": {
+                "type": "tag",
+                "value": ["default"]
+            },
+            "funcTags": {
+                "middle-aggregator": ["coordinate"],
+                "coordinator": ["coordinateWithMidAgg"]
+            }
+        },
+        {
+            "name": "leaf-agg-coord-channel",
+            "description": "Coordination between leaf aggregator and coordinator",
+            "pair": [
+                "leaf-aggregator",
+                "coordinator"
+            ],
+            "groupBy": {
+                "type": "tag",
+                "value": ["default"]
+            },
+            "funcTags": {
+                "leaf-aggregator": ["coordinate"],
+                "coordinator": ["coordinateWithLeafAgg"]
+            }
+        },
+        {
+            "name": "trainer-coord-channel",
+            "description": "Coordination between trainer and coordinator",
+            "pair": [
+                "trainer",
+                "coordinator"
+            ],
+            "groupBy": {
+                "type": "tag",
+                "value": ["default"]
+            },
+            "funcTags": {
+                "trainer": ["coordinate"],
+                "coordinator": ["coordinateWithTrainer"]
+            }
+        }
+    ],
+    "hyperparameters": {
+        "rounds": 5
+    },
+    "job": {
+        "id": "hfl-mnist-2025",
+        "name": "mnist"
+    },
+    "selector": {
+        "sort": "default",
+        "kwargs": {}
+    },
+    "maxRunTime": 600,
+    "realm": "default-cluster",
+    "role": "coordinator"
+}

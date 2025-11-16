@@ -1,78 +1,74 @@
-# Copyright 2024 Cisco Systems, Inc. and its affiliates
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#      http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-#
-# SPDX-License-Identifier: Apache-2.0
-"""LIFL's Shared Memory Backend."""
-
 import asyncio
 import logging
 import socket
-import os, sys
+import os
 import time
-
-from typing import Union
+import struct
+import threading
+from typing import Union, Optional, Dict, List
 from multiprocessing import shared_memory
 from datetime import datetime
-import threading
 from shared_memory_dict import SharedMemoryDict
+import warnings
 
 from flame.backend.abstract import AbstractBackend
 from flame.channel import Channel
-from flame.common.constants import DEFAULT_RUN_ASYNC_WAIT_TIME, EMPTY_PAYLOAD, CommType
+from flame.common.constants import EMPTY_PAYLOAD, CommType
 from flame.common.util import background_thread_loop, run_async
 from flame.proto import backend_msg_pb2 as msg_pb2
 
 logger = logging.getLogger(__name__)
 
-# We set environment variable to use multiprocessing.Lock
-# on write operations of shared memory  
+logger.setLevel(logging.DEBUG)
+
+
+# Optional: have shared_memory_dict use a multiprocessing.Lock on writes
 os.environ["SHARED_MEMORY_USE_LOCK"] = "1"
 
-SHM_DICT_SIZE = 1024
+# Larger dict size to reduce fragmentation/errors with many peers/long values
+SHM_DICT_SIZE = 4096
+
+
+def _ns_key(channel_name: str, writer_id: str, reader_id: str) -> str:
+    """Namespaced SHM buffer key to avoid cross-channel collisions."""
+    return f"{channel_name}:{writer_id}->{reader_id}"
+
 
 class LIFLSharedMemoryBackend(AbstractBackend):
-    """SharedMemoryBackend class.
-
-    SharedMemory backend is EXPERIMENTAL.
-    """
+    """SharedMemory backend using TCP for signaling (no eBPF)."""
 
     def __init__(self):
-        """Initialize an instance."""
-        self._instance = None
         self._initialized = False
-        self._loop = None
+        self._loop: Optional[asyncio.EventLoop] = None
 
-        # variables for functionality
-        self._id = None
-        self._channels = None
-        self._broker = None
+        # identity / topology
+        self._id: Optional[str] = None
+        self._job_id: Optional[str] = None
+        self._channels: Dict[str, Channel] = {}
+        self._broker: Optional[str] = None
+
+        # tasks/cleanup
+        self.tx_tasks: Dict[str, List[asyncio.Task]] = {}
+        self._cleanup_ready: Dict[str, bool] = {}
+        self._handle_task: Optional[asyncio.Task] = None
+        self._join_tasks: Dict[str, asyncio.Task] = {}
+        self._stop = False   # backend-wide stop (only if we ever want to shut down everything)
+
+        # TCP listener (for protobuf Data frames)
+        self.listen_ip = os.environ.get("LIFL_TCP_IP", "127.0.0.1")
+        self.listen_port = int(os.environ.get("LIFL_TCP_PORT", "0"))  # 0 = auto-pick
+        self.advertise_ip = os.environ.get("LIFL_ADVERTISE_IP", self.listen_ip)
+
+        self._tcp_server_sock: Optional[socket.socket] = None
+        self._accept_thread: Optional[threading.Thread] = None
+        self._closing = False
+
+        # Cached peer sockets: end_id -> socket
+        self._tcp_peers: Dict[str, socket.socket] = {}
+        self._tcp_peers_lock = threading.Lock()
+
         if self._initialized:
             return
-
-        self._backend = None
-
-        self._channels = dict()
-        self.tx_tasks = dict()
-        self._cleanup_ready = dict()
-
-        self._is_shm_buf_created = dict()
-
-        # TODO: make them configurable
-        self.sockmap_server_ip   = "127.0.0.1"
-        self.sockmap_server_port = 10105
-        self.rpc_server_ip     = "127.0.0.1"
-        self.rpc_server_port   = 10106
 
         with background_thread_loop() as loop:
             self._loop = loop
@@ -81,141 +77,136 @@ class LIFLSharedMemoryBackend(AbstractBackend):
             self._rx_queue = asyncio.Queue()
 
         _, _ = run_async(_setup_rx_queue(), self._loop)
-
         self._initialized = True
 
+    # ----------------------------
+    # Helpers
+    # ----------------------------
+    def _dict_name(self, channel: Channel, role: str) -> str:
+        """Namespace SharedMemoryDict by job_id to avoid ghost endpoints."""
+        # self._job_id is set in configure()
+        return f"{self._job_id}:{channel.name()}-{role}"
+
+    # ----------------------------
+    # AbstractBackend interface
+    # ----------------------------
     def configure(self, broker: str, job_id: str, task_id: str):
-        """Configure the backend."""
+        """Configure the backend and start TCP listener."""
         self._broker = broker
         self._job_id = job_id
         self._id = task_id
 
-        self._setup_ebpf()
-
-        logger.debug("Creating rx_thread.")
-        rx_thread = threading.Thread(target=self._rx_task)
-        rx_thread.daemon = True  # Daemonize the thread
-        rx_thread.start()
+        self._setup_tcp()
 
         async def _create_handle_data_task():
-            _ = asyncio.create_task(self._handle_data())
+            self._handle_task = asyncio.create_task(
+                self._handle_data(), name="lifl_shm_handle_data"
+            )
 
         _, success = run_async(_create_handle_data_task(), self._loop)
         if not success:
             raise SystemError("_create_handle_data_task failure")
 
-        logger.debug("Configuration of the shm backend is completed.")
-
-    def _setup_ebpf(self):
-        """Register to sockmap manager."""
-        self.sockmap_sock = self._sockmap_client(self.sockmap_server_ip, self.sockmap_server_port)
-        self.rpc_sock = self._rpc_client(self.rpc_server_ip, self.rpc_server_port)
-
-        self.pid = os.getpid()
-        self.sock_fd = self.sockmap_sock.fileno()        
-        self.fn_id = bytes.fromhex(self._id)[-2:]
-
-        skmsg_md = [self.pid, self.sock_fd, self.fn_id]
-        skmsg_md_bytes = b''.join([skmsg_md[0].to_bytes(4, byteorder = 'little'), skmsg_md[1].to_bytes(4, byteorder = 'little'), skmsg_md[2]])
-
-        logger.debug(f"skmsg_md: PID {self.pid}; socket FD {self.sock_fd}; end ID {self.fn_id}")
-        logger.debug(f"skmsg_md_bytes: {skmsg_md_bytes}")
-
-        self.rpc_sock.send(skmsg_md_bytes)
-        self.rpc_sock.close()
-
-    def _create_socket(self):
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        except socket.error as msg:
-            logger.info(f"Failed to create socket. Error code: {str(msg[0])}, Error message: {msg[1]}")
-            sys.exit()
-
-        return sock
-
-    def _rpc_client(self, remote_ip, port):
-        sock = self._create_socket()
-
-        sock.connect((remote_ip, port))
-        logger.info(f"Connected to RPC server {remote_ip}:{port}")
-
-        return sock
-
-    def _sockmap_client(self, remote_ip, port):
-        sock = self._create_socket()
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-
-        sock.connect((remote_ip, port))
-        logger.info(f"Connected to sockmap server {remote_ip}:{port}")
-
-        return sock
+        logger.debug("Configuration of the TCP+SHM backend is completed.")
 
     def loop(self):
-        """Return loop instance of asyncio."""
         return self._loop
 
     def uid(self):
-        """Return backend id."""
         return self._id
 
     def join(self, channel) -> None:
-        """Join a channel."""
-
-        shm_ends = SharedMemoryDict(name = channel.name() + "-" + channel.my_role(), size = SHM_DICT_SIZE)
-        shm_ends[self._id] = 1
-
-        logger.debug(f"{len(shm_ends)} {channel.name()}-{channel.my_role()} shm ends: {shm_ends}")
+        """Advertise myself & poll for peers via SharedMemoryDict."""
+        my_dict_name = self._dict_name(channel, channel.my_role())
+        shm_ends = SharedMemoryDict(name=my_dict_name, size=SHM_DICT_SIZE)
+        try:
+            shm_ends[self._id] = f"{self.advertise_ip}:{self.listen_port}"
+            logger.debug(f"{len(shm_ends)} {my_dict_name} shm ends: {shm_ends}")
+        finally:
+            try:
+                shm_ends.shm.close()
+            except Exception:
+                pass
 
         async def _join_inner():
-            while True:
+            peer_shm_name = self._dict_name(channel, channel.other_role())
+            while not self._closing and not self._stop:
                 await asyncio.sleep(0.5)
-
-                peer_shm_ends = SharedMemoryDict(name = channel.name() + "-" + channel.other_role(), size = SHM_DICT_SIZE)
-                logger.debug(f"{len(peer_shm_ends)} peer shm ends: {peer_shm_ends}")
-
-                for peer_end_id in peer_shm_ends.keys():
-                    if channel.has(peer_end_id) is False:
-                        print("New shm end detected:", peer_end_id)
-
-                        await channel.add(peer_end_id)
+                peer_shm_ends = SharedMemoryDict(name=peer_shm_name, size=SHM_DICT_SIZE)
+                try:
+                    logger.debug(
+                        f"{len(peer_shm_ends)} peer shm ends [{peer_shm_name}]: {peer_shm_ends}"
+                    )
+                    for peer_end_id in list(peer_shm_ends.keys()):
+                        if not channel.has(peer_end_id):
+                            print("New shm end detected:", peer_end_id)
+                            await channel.add(peer_end_id)
+                finally:
+                    try:
+                        peer_shm_ends.shm.close()
+                    except Exception:
+                        pass
 
         async def _create_join_inner_task():
-            _ = asyncio.create_task(_join_inner())
+            self._join_tasks[channel.name()] = asyncio.create_task(
+                _join_inner(), name=f"lifl_shm_join_{channel.name()}"
+            )
 
         _, success = run_async(_create_join_inner_task(), self._loop)
         if not success:
             raise SystemError("_create_join_inner_task failure")
 
     def leave(self, channel) -> None:
-        """Leave a given channel.
-        
-        TODO: notify the sockmap manager to remove the entry from eBPF map
-        """
-        logger.info("Clean up shared memory buffers.")
+        """Leave a given channel and clean up local SHM & TCP sockets for that channel."""
+        logger.info("Clean up shared memory buffers and TCP sockets for channel %s", channel.name())
 
-        for end in channel.all_ends():
-            shm_buf = shared_memory.SharedMemory(name = end)
-            shm_buf.close()
-            if end == self._id:
-                shm_buf.unlink()
+        # cancel join watcher for this channel
+        jt = self._join_tasks.pop(channel.name(), None)
+        if jt:
+            try:
+                jt.cancel()
+            except Exception:
+                pass
 
-        # NOTE: this method may recreate the shm dict.
-        shm_ends = SharedMemoryDict(name = channel.name() + "-" + channel.my_role(), size = SHM_DICT_SIZE)
-        del shm_ends[self._id]
+        # wake TX tasks so their loops break
+        _, _ = run_async(self._wake_tx_tasks(channel), self._loop)
 
-        if len(shm_ends) == 0:
-            shm_ends.shm.close()
-            shm_ends.shm.unlink()
-            del shm_ends
+        # Remove myself from my-role dict; unlink dict if empty
+        try:
+            my_dict_name = self._dict_name(channel, channel.my_role())
+            shm_ends = SharedMemoryDict(name=my_dict_name, size=SHM_DICT_SIZE)
+            try:
+                if self._id in shm_ends:
+                    del shm_ends[self._id]
+                if len(shm_ends) == 0:
+                    shm_ends.shm.close()
+                    shm_ends.shm.unlink()
+                else:
+                    shm_ends.shm.close()
+            finally:
+                try:
+                    shm_ends.shm.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
-        # NOTE: this method may recreate the shm dict.
-        other_ends = SharedMemoryDict(name = channel.name() + "-" + channel.other_role(), size = SHM_DICT_SIZE)
-        other_ends.shm.close()
+        # Close the other-role dict handle (do not unlink)
+        try:
+            other_name = self._dict_name(channel, channel.other_role())
+            other_ends = SharedMemoryDict(name=other_name, size=SHM_DICT_SIZE)
+            try:
+                other_ends.shm.close()
+            except Exception:
+                pass
+        except Exception:
+            pass
 
-    def create_tx_task(
-        self, channel_name: str, end_id: str, comm_type=CommType.UNICAST
-    ) -> bool:
-        """Create asyncio task for transmission."""
+        # NOTE: we intentionally do NOT unlink any per-message/per-link SHM
+        # segments here, because they may still be in use by the peer.
+        # The SHM segments are reused by the writer and can be cleaned at process exit.
+
+    def create_tx_task(self, channel_name: str, end_id: str, comm_type=CommType.UNICAST) -> bool:
         if channel_name not in self._channels or (
             not self._channels[channel_name].has(end_id)
             and comm_type != CommType.BROADCAST
@@ -223,40 +214,130 @@ class LIFLSharedMemoryBackend(AbstractBackend):
             return False
 
         channel = self._channels[channel_name]
-
         coro = self._tx_task(channel, end_id, comm_type)
         task = asyncio.create_task(coro)
         if channel_name not in self.tx_tasks:
-            self.tx_tasks[channel_name] = list()
+            self.tx_tasks[channel_name] = []
         self.tx_tasks[channel_name].append(task)
+        return True
 
     def attach_channel(self, channel) -> None:
-        """Attach a channel to backend."""
         self._channels[channel.name()] = channel
 
-    async def _tx_task(self, channel, end_id, comm_type: CommType):
-        """Conducts data transmission in a loop.
+    # ----------------------------
+    # TCP signaling plumbing
+    # ----------------------------
+    def _setup_tcp(self):
+        """Start a simple TCP server to receive protobuf Data frames."""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((self.listen_ip, self.listen_port))  # 0 -> kernel assigns a free port
+        self.listen_port = srv.getsockname()[1]
+        srv.listen(128)
+        self._tcp_server_sock = srv
+        logger.info(f"LIFL TCP listening on {self.listen_ip}:{self.listen_port}")
 
-        _tx_task() must be created per tx queue right after end_id is added to
-        channel (e.g., channel.add(end_id)).
-        In case of a tx task for broadcast queue, a broadcaset queue must be
-        created first.
-        """
+        self._accept_thread = threading.Thread(target=self._tcp_accept_loop, daemon=True)
+        self._accept_thread.start()
+
+    def _tcp_accept_loop(self):
+        """Accept connections and spawn readers."""
+        while not self._closing:
+            try:
+                conn, addr = self._tcp_server_sock.accept()
+            except OSError:
+                # Socket closed while leaving
+                break
+            except Exception as e:
+                if not self._closing:
+                    logger.warning(f"accept failed: {e}")
+                    time.sleep(0.1)
+                continue
+            th = threading.Thread(target=self._tcp_reader, args=(conn, addr), daemon=True)
+            th.start()
+
+    def _tcp_reader(self, conn: socket.socket, addr):
+        """Read messages: [uint32 little-endian length][protobuf Data bytes]."""
+        with conn:
+            while not self._closing:
+                hdr = self._recv_exact(conn, 4)
+                if not hdr:
+                    return
+                (nbytes,) = struct.unpack("<I", hdr)
+                payload = self._recv_exact(conn, nbytes)
+                if not payload:
+                    return
+                try:
+                    msg = msg_pb2.Data.FromString(payload)
+                except Exception as e:
+                    logger.warning(f"protobuf parse error from {addr}: {e}")
+                    continue
+
+                # Enqueue for async handling
+                _, _ = run_async(self._rx_queue.put(msg), self._loop)
+
+    def _recv_exact(self, conn: socket.socket, n: int) -> bytes:
+        """Receive exactly n bytes or return b'' if EOF."""
+        buf = bytearray()
+        while len(buf) < n:
+            try:
+                chunk = conn.recv(n - len(buf))
+            except Exception:
+                return b""
+            if not chunk:
+                return b""
+            buf += chunk
+        return bytes(buf)
+
+    def _get_or_connect_peer(self, other: str, ch_name: str) -> socket.socket:
+        """Resolve other end_id -> ip:port from peer SHM dict and cache a TCP socket."""
+        with self._tcp_peers_lock:
+            if other in self._tcp_peers:
+                return self._tcp_peers[other]
+
+        channel = self._channels[ch_name]
+        peer_dict_name = self._dict_name(channel, channel.other_role())
+
+        last_exc = None
+        for _ in range(6):  # ~3s total (6 * 0.5s)
+            try:
+                peer_shm = SharedMemoryDict(name=peer_dict_name, size=SHM_DICT_SIZE)
+                try:
+                    if other not in peer_shm:
+                        raise KeyError(f"peer {other} not found in {peer_dict_name}")
+                    hostport = peer_shm[other]
+                finally:
+                    try:
+                        peer_shm.shm.close()
+                    except Exception:
+                        pass
+
+                host, port = hostport.split(":")
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.connect((host, int(port)))
+
+                with self._tcp_peers_lock:
+                    self._tcp_peers[other] = sock
+                return sock
+            except Exception as e:
+                last_exc = e
+                time.sleep(0.5)
+
+        raise RuntimeError(f"peer connect failed for {other} on {peer_dict_name}: {last_exc}")
+
+    # ----------------------------
+    # TX tasks
+    # ----------------------------
+    async def _tx_task(self, channel, end_id, comm_type: CommType):
         if comm_type == CommType.BROADCAST:
             await self._broadcast_task(channel)
         else:
             await self._unicast_task(channel, end_id)
-
         logger.debug("_tx_task is done")
 
     async def _broadcast_task(self, channel):
-        """Broadcast messages.
-
-        shm backend doesn't support broadcast natively.
-        broadcast is simply a collection of unicast transmissions.
-        """
         txq = channel.broadcast_q()
-
         while True:
             data = await txq.get()
             if data == EMPTY_PAYLOAD:
@@ -275,17 +356,15 @@ class LIFLSharedMemoryBackend(AbstractBackend):
                     await self._cleanup_end(end_id)
 
             txq.task_done()
-
         logger.debug(f"broadcast task for {channel.name()} terminated")
 
     async def _unicast_task(self, channel, end_id):
         txq = channel.get_txq(end_id)
-
         while True:
             data = await txq.get()
             if data == EMPTY_PAYLOAD:
                 txq.task_done()
-                logger.debug("broadcast task got an empty msg from queue")
+                logger.debug("unicast task got an empty msg from queue")
                 break
 
             try:
@@ -296,130 +375,199 @@ class LIFLSharedMemoryBackend(AbstractBackend):
                 await self._cleanup_end(end_id)
 
             txq.task_done()
-
         logger.debug(f"unicast task for {end_id} terminated")
 
+    async def _wake_tx_tasks(self, channel: Channel):
+        """Push EMPTY_PAYLOAD to all TX queues so loops break cleanly for this channel."""
+        try:
+            await channel.broadcast_q().put(EMPTY_PAYLOAD)
+        except Exception:
+            pass
+        for end_id in list(channel._ends.keys()):
+            try:
+                q = channel.get_txq(end_id)
+                if q:
+                    await q.put(EMPTY_PAYLOAD)
+            except Exception:
+                pass
+
+    # ----------------------------
+    # Data path: SHM + TCP signaling
+    # ----------------------------
     def send_data(self, other: str, ch_name: str, data: bytes) -> None:
-        """Send data references to an end."""
-        msg = self._generate_data_messages(ch_name, other, data)
+        """
+        Write bytes to SHM buffer '{ch}:{self._id}->{other}' and send
+        a tiny protobuf over TCP with ONLY metadata (no payload).
+        seqno = len(data).
+        """
+        # Write payload into SHM buffer namespaced by channel
+        self.set_data(data, other, ch_name)
 
-        next_fn_id = bytes.fromhex(other)[-2:]
-        next_fn_id_int = int.from_bytes(next_fn_id, byteorder = 'little')
-
-        skmsg_md_bytes = b"".join([next_fn_id_int.to_bytes(4, byteorder = 'little'), msg.SerializeToString()])
-
-        self.sockmap_sock.sendall(skmsg_md_bytes)
-
-    def _generate_data_messages(self, ch_name: str, other: str, data: bytes) -> msg_pb2.Data:
-        self.set_data(data, other)
-
+        # Send only metadata via protobuf; seqno carries byte length
         msg = msg_pb2.Data(
-            end_id=self._id, # end_id == buf_id in shm backend
+            end_id=self._id,          # writer id; receiver reads from '{ch}:{writer}->{reader}'
             channel_name=ch_name,
-            payload=b"",
-            seqno=len(data), # Length of data instead of seq no.
+            payload=b"",              # signal only, no payload bytes
+            seqno=len(data),
             eom=True,
         )
 
-        return msg
+        blob = msg.SerializeToString()
+        frame = struct.pack("<I", len(blob)) + blob
 
-    def _rx_task(self) -> None:
-        logger.debug(f"{self._id} creating _rx_task()")
+        sock = self._get_or_connect_peer(other, ch_name)
+        try:
+            sock.sendall(frame)
+        except Exception as ex:
+            logger.debug(f"send failed to {other}: {ex}; resetting socket")
+            with self._tcp_peers_lock:
+                try:
+                    self._tcp_peers[other].close()
+                except Exception:
+                    pass
+                self._tcp_peers.pop(other, None)
+            # one retry
+            sock = self._get_or_connect_peer(other, ch_name)
+            sock.sendall(frame)
 
-        while True:
-            logger.debug(f"{self._id} receiving msg")
-            skmsg_md = self.sockmap_sock.recv(1024)
-            logger.debug(f"{self._id} received request: {skmsg_md}")
+    def get_data(self, other: str, ch_name: str, msg_size: int) -> Union[bytes, None]:
+        """Read bytes from SHM buffer '{ch}:{other}->{self._id}'."""
+        key = _ns_key(ch_name, other, self._id)
+        try:
+            shm = shared_memory.SharedMemory(name=key)
+        except FileNotFoundError:
+            # If SHM segment vanished (e.g., race or cleanup), log and return empty
+            logger.warning(f"SHM segment not found for key {key}; returning empty payload")
+            return b""
+        except Exception as e:
+            logger.warning(f"SHM open error for key {key}: {e}; returning empty payload")
+            return b""
 
-            msg = msg_pb2.Data.FromString(skmsg_md[4:])
+        try:
+            return bytes(shm.buf[:msg_size])
+        finally:
+            try:
+                shm.close()
+            except Exception:
+                pass
+            # DO NOT unlink here; writer owns the segment lifetime (so re-use works).
 
-            # NOTE: Parse SK_MSG; Check if SK_MSG is allowed or not
-            truncated_target_end_id = int.from_bytes(skmsg_md[0:3], "little")
-            truncated_self_id = int.from_bytes(bytes.fromhex(self._id)[-2:], byteorder = 'little')
+    def set_data(self, data: bytes, other: str, ch_name: str) -> None:
+        """Write bytes to SHM buffer '{ch}:{self._id}->{other}', resizing if needed."""
+        key = _ns_key(ch_name, self._id, other)
+        need = len(data)
+        shm = None
+        try:
+            # Try open existing
+            shm = shared_memory.SharedMemory(name=key)
+            if shm.size < need:
+                # Recreate larger
+                try:
+                    shm.close()
+                except Exception:
+                    pass
+                try:
+                    tmp = shared_memory.SharedMemory(name=key)
+                    tmp.close()
+                    tmp.unlink()
+                except Exception:
+                    pass
+                shm = shared_memory.SharedMemory(name=key, create=True, size=need)
+        except FileNotFoundError:
+            shm = shared_memory.SharedMemory(name=key, create=True, size=max(need, 1))
+        except Exception:
+            # Best-effort recreate
+            try:
+                if shm:
+                    shm.close()
+            except Exception:
+                pass
+            try:
+                tmp = shared_memory.SharedMemory(name=key)
+                tmp.close()
+                tmp.unlink()
+            except Exception:
+                pass
+            shm = shared_memory.SharedMemory(name=key, create=True, size=max(need, 1))
 
-            if truncated_target_end_id != truncated_self_id:
-                logger.warning(f"{self._id} (truncated_self_id) received unexpected msg! target_end_id: {truncated_target_end_id}")
-
-            _, _ = run_async(self._rx_queue.put(msg), self._loop)
+        try:
+            if need:
+                shm.buf[:need] = data
+        finally:
+            try:
+                shm.close()
+            except Exception:
+                pass
 
     async def _handle_data(self) -> None:
+        """Consume protobuf 'Data' messages and deliver SHM payload to channel rxq."""
         logger.debug("Starting _handle_data loop")
-
-        while True:
-            logger.debug("Awaiting for msg from rx queue")
+        while not self._closing and not self._stop:
             msg = await self._rx_queue.get()
+            if msg is None:  # sentinel to stop (not used right now)
+                break
 
+            # Ignore self-loop
             if msg.end_id == self._id:
-                # This case happens when message is broadcast to a self-loop
-                # e.g., distributed topology
                 logger.debug("message sent to self; do nothing")
-                return
+                continue
 
-            if msg.channel_name in self._channels:
-                channel = self._channels[msg.channel_name]
-                await self.handle(msg, channel)
+            ch_name = msg.channel_name
+            if ch_name in self._channels:
+                channel = self._channels[ch_name]
+                try:
+                    await self.handle(msg, channel)
+                except Exception as e:
+                    # Never let an exception kill the RX loop silently
+                    logger.error(f"Error handling message on channel {ch_name}: {e}", exc_info=True)
 
     async def set_cleanup_ready_async(self, end_id: str) -> None:
-        """Set cleanup ready event for a given end id.
-
-        This should be called in self._loop thread.
-        This is not yet implemented.
-        """
+        """Placeholder for cleanup-ready signaling."""
         pass
 
     def set_cleanup_ready(self, end_id: str) -> None:
-        """Set cleanup ready event for a given end id.
-
-        This should be called in self._loop thread.
-        This is not yet implemented.
-        """
+        """Placeholder for cleanup-ready signaling."""
         pass
 
-    async def _cleanup_end(self, end_id):
-        """Clean up resoure in the backend related to end_id.
+    async def _cleanup_end(self, end_id: str):
+        """Clean up resources in the backend related to end_id."""
+        logger.debug(f"SHM cleanup start for end_id={end_id}")
 
-        This should be called in self._loop thread.
-        This is not yet implemented.
-        """
-        pass
+        # 1) Close and drop cached TCP socket
+        with self._tcp_peers_lock:
+            s = self._tcp_peers.pop(end_id, None)
+            if s:
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
-    def get_data(self, other, msg_size) -> Union[bytes, None]:
-        """Return the data buffer of shared memory."""
-        read_buf = shared_memory.SharedMemory(other + "-" + self._id)
-        data = bytes(read_buf.buf[:msg_size])
+        # 2) Remove end_id from all channels (mirror p2p behavior)
+        for ch_name, channel in list(self._channels.items()):
+            if channel.has(end_id):
+                try:
+                    logger.debug(f"SHM: removing end_id={end_id} from channel={ch_name}")
+                    await channel.remove(end_id)
+                except Exception as e:
+                    logger.warning(
+                        f"SHM: failed to remove end_id={end_id} from channel={ch_name}: {e}"
+                    )
 
-        return data
-
-    def set_data(self, data: bytes, other: str) -> None:
-        """Write data to shared memory buffer."""
-        key = self._id + "-" + other
-
-        if key not in self._is_shm_buf_created:
-            wrt_buf = shared_memory.SharedMemory(name = self._id + "-" + other, create = True, size = len(data))
-            self._is_shm_buf_created[self._id + "-" + other] = True
-        else:
-            wrt_buf = shared_memory.SharedMemory(name = self._id + "-" + other)
-
-        wrt_buf.buf[:len(data)] = data
+        logger.debug(f"SHM cleanup done for end_id={end_id}")
 
     async def handle(self, msg: msg_pb2.Data, channel: Channel) -> None:
-        """Process msg."""
-        payload = self.get_data(msg.end_id, msg.seqno)
-
+        """Fetch SHM payload and push to the channel's rxq."""
+        payload = self.get_data(msg.end_id, msg.channel_name, msg.seqno)
         timestamp = datetime.now()
 
         rxq = channel.get_rxq(msg.end_id)
         if rxq is None:
-            logger.debug(f"rxq not found for {msg.end_id}")
-
-            # NOTE: We piggyback the handshake ack in the skmsg
-            # Thus, there is no need to send an explicit ack.
+            logger.debug(f"rxq not found for {msg.end_id}; adding end")
             await channel.add(msg.end_id)
             rxq = channel.get_rxq(msg.end_id)
 
-            # TODO: need to differentiate from the cleanup event.
-            # set cleanup ready event for a given end id
-            # await self.set_cleanup_ready_async(msg.end_id)
-            # return
-
         await rxq.put((payload, timestamp))
+
+
+# Ignore noisy resource_tracker warnings (we explicitly manage our SHM)
+warnings.filterwarnings("ignore", message="resource_tracker")

@@ -1,0 +1,77 @@
+{
+    "taskid": "59d06b7526964db86cf37c70e8e0cdb6bd7aa743",
+    "backend": "shm",
+    "brokers": [
+        {
+            "host": "localhost",
+            "sort": "mqtt"
+        },
+        {
+            "host": "10.10.1.1:10104",
+            "sort": "p2p"
+        },
+        {
+            "host": "localhost",
+            "sort": "shm"
+        }
+    ],
+    "groupAssociation": {
+        "leaf-agg-coord-channel": "default",
+        "param-channel": "default",
+        "hier-channel": "default"
+    },
+    "channels": [
+        {
+            "name": "leaf-agg-coord-channel",
+            "backend": "p2p",                        
+            "description": "Channel between leaf aggregator and coordinator",
+            "pair": [
+                "leaf-aggregator",
+                "coordinator"
+            ],
+            "groupBy": {
+                "type": "tag",
+                "value": [ "default" ]
+            },
+            "funcTags": {
+                "leaf-aggregator": [ "coordinate" ],
+                "coordinator": [ "coordinateWithLeafAgg" ]
+            }
+        },
+        {
+            "description": "Model update is sent from leaf aggregator to mid aggregator and vice-versa",
+            "backend": "shm",                        
+            "groupBy": {
+                "type": "tag",
+                "value": [ "default" ]
+            },
+            "name": "hier-channel",
+            "pair": [
+                "middle-aggregator",
+                "leaf-aggregator"
+            ],
+            "funcTags": {
+                "middle-aggregator": [ "distribute", "aggregate" ],
+                "leaf-aggregator": [ "fetch", "upload" ]
+            }
+        },
+        {
+            "description": "Model update is sent from leaf aggregator to trainer and vice-versa",
+            "backend": "shm",                        
+            "groupBy": {
+                "type": "tag",
+                "value": [ "default" ]
+            },
+            "name": "param-channel",
+            "pair": [
+                "leaf-aggregator",
+                "trainer"
+            ],
+            "funcTags": {
+                "leaf-aggregator": [ "distribute", "aggregate" ],
+                "trainer": [ "fetch", "upload" ]
+            }
+        }
+    ]
+   
+}
